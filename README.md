@@ -23,6 +23,22 @@ storage, and an interactive monitoring dashboard.
 It explores how artificial intelligence can support marine
 biodiversity research and reduce manual image annotation effort.
 
+
+## Application Preview
+
+### Interactive Dashboard
+
+![OceanVision Dashboard](screenshots/dashboard.png)
+
+### Fish Instance Segmentation
+
+![Segmentation Results](screenshots/segmentation.png)
+
+### Model Evaluation
+
+![Model Evaluation](screenshots/evaluation.png)
+
+
 ## Key Features
 
 - Custom-trained YOLO26n instance segmentation model.
@@ -230,10 +246,14 @@ python -m pip install -r requirements.txt
 
 ### 2. Model Setup
 
-Obtain the trained OceanVision V2 segmentation checkpoint
-from the repository release when available.
 
-Place the checkpoint at:
+### 2. Model Setup
+
+Download the custom-trained OceanVision V2 segmentation model:
+
+[Download OceanVision V2 Model](https://github.com/sasikiransaladi786/oceanvision-ai/releases/download/v2.0.0/oceanvision-v2-seg.pt)
+
+Place the downloaded checkpoint at:
 
 ```text
 backend/models/oceanvision-v2-seg.pt
@@ -249,6 +269,7 @@ The application requires valid model weights.
 Synthetic demo inference is no longer supported.
 
 Only load trusted model checkpoints.
+
 
 ### 3. Start the Backend
 
