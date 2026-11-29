@@ -1,0 +1,58 @@
+
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Frontend dependencies and builds
+node_modules/
+.next/
+out/
+dist/
+build/
+*.tsbuildinfo
+
+# Local application data
+backend/data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Model weights
+*.pt
+*.pth
+*.onnx
+*.engine
+
+# Training artifacts
+runs/
+datasets/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Backup files
+requirements-backup.txt
+*.bak
+
+# Logs
+*.log
+npm-debug.log*
+
+# IDE configuration
+.vscode/
+.idea/
+
+# Operating system files
+.DS_Store
+Thumbs.db
