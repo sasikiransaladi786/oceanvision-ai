@@ -146,6 +146,56 @@ Further annotation quality auditing is recommended.
 | Model Parameters | Approximately 2.7 million |
 | Checkpoint Size | Approximately 6.6 MB |
 
+
+## Reproducing the Training Pipeline
+
+Download the original Peixos Fish dataset from:
+
+https://huggingface.co/datasets/LibreYOLO/peixos-fish
+
+Extract the dataset into a directory named `peixos-fish`
+with its original train, valid and test splits.
+
+Activate the backend Python environment and execute
+the following commands from the repository root.
+
+### Prepare the Dataset
+
+```bash
+python training/prepare_dataset.py --source datasets/peixos-fish --target datasets/oceanvision-fish-v2
+```
+
+The preparation script consolidates fish-related classes,
+removes artifact annotations, preserves segmentation polygons,
+and generates the YOLO dataset configuration.
+
+### Expected Dataset Statistics
+
+| Split | Images | Fish Annotations | Removed |
+|---|---:|---:|---:|
+| Train | 783 | 8498 | 551 |
+| Validation | 255 | 2459 | 146 |
+| Test | 118 | 317 | 0 |
+| Total | 1156 | 11274 | 697 |
+
+### Train the Model
+
+```bash
+python training/train.py --data datasets/oceanvision-fish-v2/data.yaml
+```
+
+### Evaluate the Model
+
+```bash
+python training/evaluate.py --weights runs/OceanVision/fish-segmentation-v2/weights/best.pt --data datasets/oceanvision-fish-v2/data.yaml --split test
+```
+
+The original model was trained on Google Colab using
+an NVIDIA Tesla T4 GPU.
+
+Training results may vary depending on hardware,
+dependency versions and runtime configuration.
+
 ## Model Evaluation
 
 Evaluation was performed on the held-out test split

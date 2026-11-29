@@ -8,3 +8,4 @@ numpy>=1.26
 ultralytics==8.4.220
 torch==2.14.1
 torchvision==0.29.1
+PyYAML>=6.0
