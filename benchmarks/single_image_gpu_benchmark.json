@@ -1,0 +1,34 @@
+[
+    {
+        "model": "YOLO26n-seg",
+        "gpu": "Tesla T4",
+        "batch_size": 1,
+        "unique_images": 50,
+        "total_predictions": 150,
+        "mean_inference_ms": 14.84,
+        "median_inference_ms": 14.24,
+        "p95_inference_ms": 21.11,
+        "mean_pipeline_ms": 21.94,
+        "median_pipeline_ms": 21.22,
+        "p95_pipeline_ms": 29.67,
+        "estimated_images_per_second": 45.58,
+        "peak_gpu_allocated_gb": 0.112,
+        "peak_gpu_reserved_gb": 0.137
+    },
+    {
+        "model": "YOLO26m-seg",
+        "gpu": "Tesla T4",
+        "batch_size": 1,
+        "unique_images": 50,
+        "total_predictions": 150,
+        "mean_inference_ms": 33.95,
+        "median_inference_ms": 34.11,
+        "p95_inference_ms": 34.89,
+        "mean_pipeline_ms": 40.42,
+        "median_pipeline_ms": 40.43,
+        "p95_pipeline_ms": 41.44,
+        "estimated_images_per_second": 24.74,
+        "peak_gpu_allocated_gb": 0.269,
+        "peak_gpu_reserved_gb": 0.305
+    }
+]

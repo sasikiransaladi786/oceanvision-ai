@@ -7,14 +7,7 @@ const API =
   process.env.NEXT_PUBLIC_API_BASE_URL ||
   "http://localhost:8000";
 
-type Analysis = {
-  id: number;
-  filename: string;
-  created_at: string;
-  mode: string;
-  total_detections: number;
-  species_counts: Record<string, number>;
-};
+type Mode = "nano" | "medium" | "compare";
 
 type Detection = {
   label: string;
@@ -23,68 +16,183 @@ type Detection = {
   polygon?: number[][];
 };
 
+type Analysis = {
+  id: number;
+  filename: string;
+  created_at: string;
+  mode: string;
+  model_id?: string | null;
+  model_name?: string | null;
+  total_detections: number;
+  inference_ms?: number | null;
+  annotated_image_url: string;
+};
+
 type Result = Analysis & {
   model: string;
   device: string;
   confidence_threshold: number;
+  mean_confidence: number;
   inference_ms: number;
   processing_ms: number;
+  prediction_ms: number;
+  model_load_ms: number;
   detections: Detection[];
-  annotated_image_url: string;
+};
+
+type Comparison = {
+  mode: "comparison";
+  comparison_id: string;
+  comparison_ms: number;
+  nano: Result;
+  medium: Result;
+  metrics: {
+    detection_difference: number;
+    confidence_difference: number;
+    inference_difference_ms: number;
+    medium_latency_ratio: number | null;
+  };
 };
 
 type ModelStatus = {
-  mode: string;
-  model_configured: boolean;
-  model_loaded: boolean;
-  model_name: string;
   device: string;
   gpu: string | null;
+  model_loaded: boolean;
+  active_model: string | null;
+  available_models: {
+    id: string;
+    name: string;
+    available: boolean;
+    loaded: boolean;
+    size_mb: number;
+  }[];
 };
 
 type Summary = {
   analyses: number;
   detections: number;
+  comparisons: number;
   model: ModelStatus;
-  modes: Record<string, number>;
 };
 
+type BenchmarkRow = Record<
+  string,
+  string | number | null
+>;
+
+type Benchmarks = {
+  evaluation: BenchmarkRow[] | null;
+  training: BenchmarkRow[] | null;
+  cloud_gpu: BenchmarkRow[] | null;
+  local_gpu: BenchmarkRow[] | null;
+};
+
+const MODES: {
+  id: Mode;
+  title: string;
+  description: string;
+}[] = [
+  {
+    id: "nano",
+    title: "YOLO26 Nano",
+    description: "Speed-focused segmentation"
+  },
+  {
+    id: "medium",
+    title: "YOLO26 Medium",
+    description: "Higher measured test mAP"
+  },
+  {
+    id: "compare",
+    title: "Compare models",
+    description: "Same image, both models"
+  }
+];
+
+function formatNumber(
+  value: unknown,
+  digits = 2,
+  multiplier = 1,
+  suffix = ""
+) {
+  if (
+    value === null ||
+    value === undefined ||
+    value === ""
+  ) return "—";
+
+  const n = Number(value);
+
+  return Number.isFinite(n)
+    ? `${(n * multiplier).toFixed(digits)}${suffix}`
+    : "—";
+}
+
+async function getJSON<T>(path: string): Promise<T> {
+  const response = await fetch(`${API}${path}`, {
+    cache: "no-store"
+  });
+
+  if (!response.ok) {
+    throw new Error(`Request failed: ${path}`);
+  }
+
+  return response.json();
+}
+
 export default function Home() {
+  const [mode, setMode] = useState<Mode>("compare");
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState("");
-  const [result, setResult] = useState<Result | null>(null);
+  const [results, setResults] = useState<Result[]>([]);
+  const [comparison, setComparison] =
+    useState<Comparison | null>(null);
+
   const [history, setHistory] = useState<Analysis[]>([]);
-  const [summary, setSummary] = useState<Summary | null>(null);
+  const [summary, setSummary] =
+    useState<Summary | null>(null);
+
+  const [benchmarks, setBenchmarks] =
+    useState<Benchmarks | null>(null);
+
   const [confidence, setConfidence] = useState(0.35);
   const [busy, setBusy] = useState(false);
   const [connected, setConnected] = useState(false);
-  const [error, setError] = useState("");
   const [dragging, setDragging] = useState(false);
+  const [error, setError] = useState("");
+  const [benchmarkError, setBenchmarkError] = useState("");
+  const [historyFilter, setHistoryFilter] = useState("all");
 
   async function refresh() {
     try {
       const [h, s] = await Promise.all([
-        fetch(`${API}/api/history`, { cache: "no-store" }),
-        fetch(`${API}/api/summary`, { cache: "no-store" })
+        getJSON<Analysis[]>("/api/history?limit=100"),
+        getJSON<Summary>("/api/summary")
       ]);
 
-      if (!h.ok || !s.ok) {
-        throw new Error("Backend request failed.");
-      }
-
-      setHistory(await h.json());
-      setSummary(await s.json());
+      setHistory(h);
+      setSummary(s);
       setConnected(true);
     } catch {
       setConnected(false);
-      setError(
-        "Backend not reachable. Start FastAPI on port 8000."
+      setError("Backend unavailable. Check FastAPI on port 8000.");
+    }
+  }
+
+  async function refreshBenchmarks() {
+    try {
+      setBenchmarks(
+        await getJSON<Benchmarks>("/api/benchmarks")
       );
+      setBenchmarkError("");
+    } catch {
+      setBenchmarkError("Benchmark data unavailable.");
     }
   }
 
   useEffect(() => {
     refresh();
+    refreshBenchmarks();
   }, []);
 
   useEffect(() => {
@@ -102,41 +210,61 @@ export default function Home() {
   function chooseFile(f?: File) {
     if (!f || busy) return;
 
-    if (
-      !["image/jpeg", "image/png", "image/webp"].includes(
-        f.type
-      )
-    ) {
-      setError("Please select a JPG, PNG or WEBP image.");
+    if (!["image/jpeg", "image/png", "image/webp"].includes(f.type)) {
+      setError("Select a JPG, PNG or WEBP image.");
       return;
     }
 
-    if (f.size > 15 * 1024 * 1024) {
-      setError("Maximum file size is 15 MB.");
+    if (!f.size || f.size > 15 * 1024 * 1024) {
+      setError("Select a non-empty image below 15 MB.");
       return;
     }
 
     setFile(f);
-    setResult(null);
+    setResults([]);
+    setComparison(null);
     setError("");
   }
 
+  const model = summary?.model;
+
+  const available = (id: string) =>
+    model?.available_models?.some(
+      m => m.id === id && m.available
+    ) ?? false;
+
+  const ready =
+    connected &&
+    (mode === "compare"
+      ? available("nano") && available("medium")
+      : available(mode));
+
   async function analyze() {
-    if (!file || busy) return;
+    if (!file || busy || !ready) return;
 
     setBusy(true);
     setError("");
-    setResult(null);
+    setResults([]);
+    setComparison(null);
 
     const data = new FormData();
     data.append("file", file);
-    data.append("confidence", confidence.toString());
+    data.append("confidence", String(confidence));
+
+    if (mode !== "compare") {
+      data.append("model_id", mode);
+    }
 
     try {
-      const response = await fetch(`${API}/api/analyze`, {
-        method: "POST",
-        body: data
-      });
+      const response = await fetch(
+        `${API}${mode === "compare"
+          ? "/api/compare"
+          : "/api/analyze"}`,
+        {
+          method: "POST",
+          body: data
+        }
+      );
 
       const payload = await response.json();
 
@@ -144,17 +272,25 @@ export default function Home() {
         throw new Error(
           typeof payload.detail === "string"
             ? payload.detail
-            : "Image analysis failed."
+            : "Analysis failed."
         );
       }
 
-      setResult(payload);
+      if (mode === "compare") {
+        const result = payload as Comparison;
+        setComparison(result);
+        setResults([result.nano, result.medium]);
+      } else {
+        setResults([payload as Result]);
+      }
+
       await refresh();
-    } catch (e: unknown) {
+
+    } catch (e) {
       setError(
         e instanceof Error
           ? e.message
-          : "Could not analyze image."
+          : "Unable to analyze image."
       );
     } finally {
       setBusy(false);
@@ -163,35 +299,19 @@ export default function Home() {
 
   function reset() {
     setFile(null);
-    setResult(null);
+    setResults([]);
+    setComparison(null);
     setError("");
   }
 
-  const model = summary?.model;
-
-  const gpuEnabled =
-    model?.device?.startsWith("cuda") ?? false;
-
-  const modelReady =
-    connected && model?.model_loaded === true;
-
-  const averageConfidence =
-    result && result.detections.length > 0
-      ? result.detections.reduce(
-          (sum, item) => sum + item.confidence,
-          0
-        ) / result.detections.length
-      : null;
-
-  const sortedDetections = result
-    ? [...result.detections].sort(
-        (a, b) => b.confidence - a.confidence
-      )
-    : [];
+  const filteredHistory = history.filter(
+    item =>
+      historyFilter === "all" ||
+      (item.model_id || "legacy") === historyFilter
+  );
 
   return (
     <main className="shell">
-
       <aside className="sidebar">
         <div className="brand">
           <div className="brandMark">OV</div>
@@ -203,27 +323,22 @@ export default function Home() {
 
         <div className="navLabel">WORKSPACE</div>
 
-        <a className="nav active" href="#overview">
-          <span>Overview</span>
-        </a>
-
-        <a className="nav" href="#analysis">
-          <span>Image analysis</span>
-        </a>
-
-        <a className="nav" href="#history">
-          <span>Observation history</span>
-        </a>
-
+        <a className="nav" href="#overview">Overview</a>
+        <a className="nav" href="#analysis">Image analysis</a>
+        <a className="nav" href="#benchmarks">Model laboratory</a>
+        <a className="nav" href="#history">Analysis history</a>
         <a className="nav" href={`${API}/api/export.csv`}>
-          <span>Export reports</span>
+          Export reports
         </a>
 
         <div className="sidebarModel">
-          <small>ACTIVE MODEL</small>
-          <b>OceanVision V2</b>
-          <span>YOLO26n-seg</span>
-          <span>Single-class fish segmentation</span>
+          <small>INFERENCE ENGINE</small>
+          <b>OceanVision V3</b>
+          <span>YOLO26n-seg / YOLO26m-seg</span>
+          <span>Dual-model segmentation</span>
+          <span>
+            Active: {model?.active_model || "None"}
+          </span>
         </div>
 
         <div className="sideBottom">
@@ -236,76 +351,62 @@ export default function Home() {
       </aside>
 
       <section className="main" id="overview">
-
         <header className="topbar">
           <div>
             <div className="eyebrow">
-              MARINE BIODIVERSITY / WORKSPACE
+              MARINE INTELLIGENCE / MODEL LABORATORY
             </div>
             <h1>Monitoring overview</h1>
           </div>
 
-          <div className={`status ${modelReady ? "live" : "offline"}`}>
+          <div className={`status ${connected ? "live" : "offline"}`}>
             <i />
-            {modelReady
-              ? "Model online"
-              : connected
-              ? "Model unavailable"
-              : "Backend offline"}
+            {connected ? "Backend online" : "Backend offline"}
           </div>
         </header>
 
         <div className="intro">
           <div>
-            <div className="eyebrow">OCEANVISION AI / V2</div>
-            <h2>Observe below the surface.</h2>
+            <div className="eyebrow">OCEANVISION AI / V3</div>
+            <h2>Observe. Compare. Evaluate.</h2>
             <p>
-              AI-powered fish detection and instance segmentation
-              for underwater imagery.
+              Underwater instance segmentation with comparative
+              model evaluation and hardware benchmarking.
             </p>
           </div>
-
-          <div className="versionTag">
-            INSTANCE SEGMENTATION
-          </div>
+          <div className="versionTag">DUAL MODEL ENGINE</div>
         </div>
 
         <div className="metrics">
-
           <Metric
-            label="TOTAL ANALYSES"
-            value={summary?.analyses ?? "--"}
-            note="Recorded image analyses"
+            label="MODEL ANALYSES"
+            value={summary?.analyses ?? "—"}
+            note="Includes historical records"
           />
-
           <Metric
-            label="TOTAL DETECTIONS"
-            value={summary?.detections ?? "--"}
-            note="Includes historical demo records"
+            label="TOTAL PREDICTIONS"
+            value={summary?.detections ?? "—"}
+            note="Not a unique fish count"
           />
-
+          <Metric
+            label="COMPARISONS"
+            value={summary?.comparisons ?? "—"}
+            note="Completed dual-model runs"
+          />
           <Metric
             label="COMPUTE DEVICE"
             value={
               !connected
-                ? "--"
-                : gpuEnabled
+                ? "—"
+                : model?.device.startsWith("cuda")
                 ? "GPU"
                 : "CPU"
             }
-            note={model?.gpu || model?.device || "Not connected"}
+            note={model?.gpu || model?.device || "Offline"}
           />
-
-          <Metric
-            label="MODEL STATUS"
-            value={modelReady ? "Ready" : "Offline"}
-            note="OceanVision V2 segmentation"
-          />
-
         </div>
 
-        <section className="panel analysisPanel" id="analysis">
-
+        <section className="panel" id="analysis">
           <div className="panelHead">
             <div>
               <span className="eyebrow">COMPUTER VISION</span>
@@ -314,16 +415,32 @@ export default function Home() {
             <span className="step">01 / ANALYZE</span>
           </div>
 
-          <div className="settings">
+          <div className="modeGrid">
+            {MODES.map(item => (
+              <button
+                key={item.id}
+                className={`modeCard ${mode === item.id ? "selected" : ""}`}
+                disabled={busy}
+                aria-pressed={mode === item.id}
+                onClick={() => {
+                  setMode(item.id);
+                  setResults([]);
+                  setComparison(null);
+                }}
+              >
+                <b>{item.title}</b>
+                <small>{item.description}</small>
+              </button>
+            ))}
+          </div>
 
+          <div className="settings">
             <div className="confidenceControl">
               <div className="controlHeader">
                 <label htmlFor="confidence">
                   Confidence threshold
                 </label>
-                <strong>
-                  {Math.round(confidence * 100)}%
-                </strong>
+                <strong>{Math.round(confidence * 100)}%</strong>
               </div>
 
               <input
@@ -334,9 +451,7 @@ export default function Home() {
                 step="0.05"
                 value={confidence}
                 disabled={busy}
-                onChange={e =>
-                  setConfidence(Number(e.target.value))
-                }
+                onChange={e => setConfidence(Number(e.target.value))}
               />
 
               <div className="rangeLabels">
@@ -346,97 +461,50 @@ export default function Home() {
             </div>
 
             <div className="modelInfo">
-              <small>INFERENCE ENGINE</small>
-              <b>YOLO26n-seg</b>
-              <span>
-                {gpuEnabled
-                  ? "CUDA acceleration"
-                  : modelReady
-                  ? "CPU inference"
-                  : "Awaiting backend"}
-              </span>
+              <small>SELECTED ENGINE</small>
+              <b>{MODES.find(m => m.id === mode)?.title}</b>
+              <span>{ready ? "Ready" : "Unavailable"}</span>
             </div>
-
           </div>
 
-          <div className="comparisonGrid">
-
-            <div className="imageColumn">
-              <div className="imageHeading">
-                <b>Original image</b>
-                <span>INPUT</span>
+          <label
+            className={`dropzone ${dragging ? "dragging" : ""}`}
+            onDragOver={e => {
+              e.preventDefault();
+              if (!busy) setDragging(true);
+            }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={e => {
+              e.preventDefault();
+              setDragging(false);
+              chooseFile(e.dataTransfer.files[0]);
+            }}
+          >
+            {preview ? (
+              <img src={preview} alt="Original underwater image" />
+            ) : (
+              <div className="dropInner">
+                <div className="uploadIcon">+</div>
+                <b>Upload underwater imagery</b>
+                <span>Drag and drop or browse files</span>
+                <span>JPG, PNG, WEBP / Max 15 MB</span>
               </div>
+            )}
 
-              <label
-                className={`dropzone ${dragging ? "dragging" : ""}`}
-                onDragOver={e => {
-                  e.preventDefault();
-                  if (!busy) setDragging(true);
-                }}
-                onDragLeave={() => setDragging(false)}
-                onDrop={e => {
-                  e.preventDefault();
-                  setDragging(false);
-                  chooseFile(e.dataTransfer.files[0]);
-                }}
-              >
-                {preview ? (
-                  <img src={preview} alt="Original underwater image" />
-                ) : (
-                  <div className="dropInner">
-                    <div className="uploadIcon">+</div>
-                    <b>Upload underwater imagery</b>
-                    <span>Drag and drop or browse files</span>
-                    <span>JPG, PNG, WEBP / Max 15 MB</span>
-                  </div>
-                )}
-
-                <input
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  disabled={busy}
-                  onChange={e => {
-                    chooseFile(e.target.files?.[0]);
-                    e.target.value = "";
-                  }}
-                />
-              </label>
-            </div>
-
-            <div className="imageColumn">
-              <div className="imageHeading">
-                <b>Segmentation result</b>
-                <span>OUTPUT</span>
-              </div>
-
-              <div className="outputImage">
-                {busy ? (
-                  <div className="dropInner">
-                    <div className="spinner" />
-                    <b>Analyzing image...</b>
-                    <span>Running fish segmentation</span>
-                  </div>
-                ) : result ? (
-                  <img
-                    src={`${API}${result.annotated_image_url}`}
-                    alt="Fish segmentation output"
-                  />
-                ) : (
-                  <div className="dropInner">
-                    <div className="outputIcon">AI</div>
-                    <b>Awaiting analysis</b>
-                    <span>Segmentation results will appear here</span>
-                  </div>
-                )}
-              </div>
-            </div>
-
-          </div>
+            <input
+              type="file"
+              aria-label="Upload underwater image"
+              accept="image/jpeg,image/png,image/webp"
+              disabled={busy}
+              onChange={e => {
+                chooseFile(e.target.files?.[0]);
+                e.target.value = "";
+              }}
+            />
+          </label>
 
           <div className="uploadActions">
-            <span>
-              {file ? file.name : "No image selected"}
-            </span>
+            <span>{file?.name || "No image selected"}</span>
 
             <div className="buttonGroup">
               <button
@@ -449,10 +517,14 @@ export default function Home() {
 
               <button
                 className="primaryButton"
+                disabled={!file || busy || !ready}
                 onClick={analyze}
-                disabled={!file || busy || !modelReady}
               >
-                {busy ? "Analyzing..." : "Run segmentation"}
+                {busy
+                  ? "Processing..."
+                  : mode === "compare"
+                  ? "Compare both models"
+                  : "Run segmentation"}
               </button>
             </div>
           </div>
@@ -460,239 +532,287 @@ export default function Home() {
           {error && (
             <div className="error" role="alert">
               {error}
-              {!connected && (
-                <button onClick={refresh}>Retry connection</button>
-              )}
+              <button onClick={() => {
+                setError("");
+                refresh();
+              }}>
+                Refresh connection
+              </button>
             </div>
           )}
 
-          {result && (
-            <div className="resultBlock">
+          {busy && (
+            <div className="dropInner" role="status">
+              <div className="spinner" />
+              <b>Running segmentation...</b>
+              <span>
+                Model initialization may increase first-run latency.
+              </span>
+            </div>
+          )}
 
+          {results.length > 0 && (
+            <div className="resultBlock">
               <div className="panelHead">
                 <div>
                   <span className="eyebrow">INFERENCE REPORT</span>
-                  <h3>Analysis complete</h3>
+                  <h3>Segmentation results</h3>
                 </div>
-                <span className="resultTag">
-                  {result.mode === "yolo"
-                    ? "REAL AI PREDICTION"
-                    : "DEMO DATA"}
-                </span>
+                <span className="resultTag">COMPLETE</span>
               </div>
 
-              <div className="resultMetrics">
-
-                <Metric
-                  label="DETECTED FISH"
-                  value={result.total_detections}
-                  note="Predicted instances"
-                />
-
-                <Metric
-                  label="MEAN CONFIDENCE"
-                  value={
-                    averageConfidence !== null
-                      ? `${(averageConfidence * 100).toFixed(1)}%`
-                      : "--"
-                  }
-                  note="Not an accuracy measure"
-                />
-
-                <Metric
-                  label="INFERENCE TIME"
-                  value={`${result.inference_ms.toFixed(1)} ms`}
-                  note="Reported model inference"
-                />
-
-                <Metric
-                  label="PROCESSING TIME"
-                  value={`${(result.processing_ms / 1000).toFixed(2)} s`}
-                  note="Backend image processing"
-                />
-
+              <div className={`comparisonGrid ${
+                results.length === 1 ? "singleResult" : ""
+              }`}>
+                {results.map(result => (
+                  <ResultCard key={result.id} result={result} />
+                ))}
               </div>
 
-              <div className="resultMeta">
-                <span>Model: {result.model}</span>
-                <span>Device: {result.device}</span>
-                <span>
-                  Threshold: {Math.round(result.confidence_threshold * 100)}%
-                </span>
-              </div>
-
-              <div className="detectionHeader">
-                <h3>Detected instances</h3>
-
-                <a
-                  href={`${API}${result.annotated_image_url}`}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  Open full image
-                </a>
-              </div>
-
-              {sortedDetections.length === 0 ? (
-                <div className="empty">
-                  No fish detected at the selected threshold.
-                </div>
-              ) : (
-                <div className="tableWrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Instance</th>
-                        <th>Class</th>
-                        <th>Confidence</th>
-                        <th>Mask</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {sortedDetections.map((item, index) => (
-                        <tr key={index}>
-                          <td>
-                            #{String(index + 1).padStart(2, "0")}
-                          </td>
-                          <td>{item.label}</td>
-                          <td>
-                            <div className="confidenceCell">
-                              <div className="confidenceTrack">
-                                <div
-                                  className="confidenceFill"
-                                  style={{
-                                    width: `${item.confidence * 100}%`
-                                  }}
-                                />
-                              </div>
-                              <span>
-                                {(item.confidence * 100).toFixed(1)}%
-                              </span>
-                            </div>
-                          </td>
-                          <td>
-                            {item.polygon && item.polygon.length > 0
-                              ? "Available"
-                              : "None"}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+              {comparison && (
+                <div className="resultBlock">
+                  <h3>Comparison summary</h3>
+                  <div className="metrics">
+                    <Metric
+                      label="DETECTION DIFFERENCE"
+                      value={comparison.metrics.detection_difference}
+                      note="Medium minus Nano"
+                    />
+                    <Metric
+                      label="INFERENCE DIFFERENCE"
+                      value={formatNumber(
+                        comparison.metrics.inference_difference_ms,
+                        2, 1, " ms"
+                      )}
+                      note="Medium minus Nano"
+                    />
+                    <Metric
+                      label="LATENCY RATIO"
+                      value={formatNumber(
+                        comparison.metrics.medium_latency_ratio,
+                        2, 1, "×"
+                      )}
+                      note="Medium / Nano"
+                    />
+                    <Metric
+                      label="COMPARISON TIME"
+                      value={formatNumber(
+                        comparison.comparison_ms,
+                        2, 0.001, " s"
+                      )}
+                      note="Backend comparison duration"
+                    />
+                  </div>
                 </div>
               )}
 
               <p className="notice">
-                Predictions may contain missed fish or false positives.
-                Detected instances are not a verified population count.
-                This model does not identify individual fish species.
+                Detection confidence and additional predictions
+                do not establish accuracy. Predictions may contain
+                missed fish and false positives. Single-image
+                timings may include initialization effects.
               </p>
+            </div>
+          )}
+        </section>
 
+        <section className="panel sectionGap" id="benchmarks">
+          <div className="panelHead">
+            <div>
+              <span className="eyebrow">MODEL PERFORMANCE</span>
+              <h3>Model comparison laboratory</h3>
+            </div>
+            <button
+              className="secondaryButton"
+              onClick={refreshBenchmarks}
+            >
+              Refresh
+            </button>
+          </div>
+
+          {benchmarkError && (
+            <div className="error">{benchmarkError}</div>
+          )}
+
+          <h4>Held-out test evaluation</h4>
+          <p className="evaluationNote">
+            {benchmarks?.evaluation?.[0]?.test_images ?? "—"} images /
+            {" "}
+            {benchmarks?.evaluation?.[0]?.test_annotations ?? "—"}
+            {" "}annotated instances.
+            These are dataset metrics, not live image accuracy.
+          </p>
+
+          <BenchmarkTable
+            rows={benchmarks?.evaluation}
+            fields={[
+              ["mask_precision", "Mask precision", 100, "%"],
+              ["mask_recall", "Mask recall", 100, "%"],
+              ["mask_map50", "Mask mAP@50", 100, "%"],
+              ["mask_map50_95", "Mask mAP@50–95", 100, "%"],
+              ["box_precision", "Box precision", 100, "%"],
+              ["box_recall", "Box recall", 100, "%"],
+              ["box_map50", "Box mAP@50", 100, "%"],
+              ["box_map50_95", "Box mAP@50–95", 100, "%"],
+              ["model_size_mb", "Model size", 1, " MB"]
+            ]}
+          />
+
+          <div className="benchmarkGrid">
+            <BenchmarkChart
+              title="Mask mAP@50–95"
+              rows={benchmarks?.evaluation}
+              field="mask_map50_95"
+              multiplier={100}
+              suffix="%"
+              maximum={100}
+            />
+            <BenchmarkChart
+              title="Training duration"
+              rows={benchmarks?.training}
+              field="training_time_minutes"
+              suffix=" min"
+            />
+            <BenchmarkChart
+              title="Tesla T4 mean inference"
+              rows={benchmarks?.cloud_gpu}
+              field="mean_inference_ms"
+              suffix=" ms"
+            />
+            <BenchmarkChart
+              title="GTX 1650 mean inference"
+              rows={benchmarks?.local_gpu}
+              field="mean_inference_ms"
+              suffix=" ms"
+            />
+          </div>
+
+          <h4>Training comparison</h4>
+          <BenchmarkTable
+            rows={benchmarks?.training}
+            fields={[
+              ["completed_epochs", "Completed epochs", 1, ""],
+              ["training_time_minutes", "Training time", 1, " min"],
+              ["average_epoch_seconds", "Average epoch", 1, " s"],
+              ["peak_gpu_allocated_gb", "Peak allocated", 1, " GiB"],
+              ["peak_gpu_reserved_gb", "Peak reserved", 1, " GiB"]
+            ]}
+          />
+
+          <h4>Tesla T4 — cloud GPU benchmark</h4>
+          <p className="evaluationNote">
+            Single-image inference using 50 test images,
+            repeated three times per model.
+          </p>
+          <BenchmarkTable
+            rows={benchmarks?.cloud_gpu}
+            fields={[
+              ["mean_inference_ms", "Mean inference", 1, " ms"],
+              ["p95_inference_ms", "P95 inference", 1, " ms"],
+              ["mean_pipeline_ms", "Mean pipeline", 1, " ms"],
+              ["estimated_images_per_second", "Estimated images/s", 1, ""],
+              ["peak_gpu_allocated_gb", "Peak allocated", 1, " GiB"],
+              ["peak_gpu_reserved_gb", "Peak reserved", 1, " GiB"]
+            ]}
+          />
+
+          <h4>GTX 1650 — local GPU feasibility</h4>
+          <p className="evaluationNote">
+            Synthetic 640 × 640 image, 20 measured predictions
+            per model after warm-up. Not directly comparable
+            with the real-image cloud benchmark.
+          </p>
+          <BenchmarkTable
+            rows={benchmarks?.local_gpu}
+            fields={[
+              ["mean_inference_ms", "Mean inference", 1, " ms"],
+              ["median_inference_ms", "Median inference", 1, " ms"],
+              ["p95_inference_ms", "P95 inference", 1, " ms"],
+              ["mean_pipeline_ms", "Mean pipeline", 1, " ms"],
+              ["peak_gpu_allocated_gib", "Peak allocated", 1, " GiB"],
+              ["peak_gpu_reserved_gib", "Peak reserved", 1, " GiB"]
+            ]}
+          />
+
+          <p className="notice">
+            GPU memory figures describe PyTorch allocator memory,
+            not total GPU usage. Estimated throughput is not
+            measured video FPS.
+          </p>
+        </section>
+
+        <section className="panel sectionGap" id="history">
+          <div className="panelHead">
+            <div>
+              <span className="eyebrow">OBSERVATION LOG</span>
+              <h3>Analysis history</h3>
+            </div>
+            <a href={`${API}/api/export.csv`}>Export CSV</a>
+          </div>
+
+          <div className="historyControls">
+            <label htmlFor="historyFilter">Filter model</label>
+            <select
+              id="historyFilter"
+              value={historyFilter}
+              onChange={e => setHistoryFilter(e.target.value)}
+            >
+              <option value="all">All models</option>
+              <option value="nano">Nano</option>
+              <option value="medium">Medium</option>
+              <option value="legacy">Legacy records</option>
+            </select>
+          </div>
+
+          {filteredHistory.length === 0 ? (
+            <div className="empty">No matching analyses.</div>
+          ) : (
+            <div className="tableWrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Image</th>
+                    <th>Model</th>
+                    <th>Predictions</th>
+                    <th>Inference</th>
+                    <th>Date</th>
+                    <th>Output</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredHistory.map(item => (
+                    <tr key={item.id}>
+                      <td>{item.filename}</td>
+                      <td>{item.model_name || "Legacy"}</td>
+                      <td>{item.total_detections}</td>
+                      <td>{formatNumber(item.inference_ms, 2, 1, " ms")}</td>
+                      <td>{new Date(item.created_at).toLocaleString()}</td>
+                      <td>
+                        <a
+                          href={`${API}/api/image/${item.id}`}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          View
+                        </a>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
 
+          <div className="historyFoot">
+            Showing {filteredHistory.length} of {history.length}
+            {" "}retrieved records.
+          </div>
         </section>
 
-        <div className="bottomGrid">
-
-          <section className="panel" id="history">
-
-            <div className="panelHead">
-              <div>
-                <span className="eyebrow">OBSERVATION LOG</span>
-                <h3>Recent analyses</h3>
-              </div>
-
-              <a href={`${API}/api/export.csv`}>
-                Export CSV
-              </a>
-            </div>
-
-            {history.length === 0 ? (
-              <div className="empty">
-                No observations available.
-              </div>
-            ) : (
-              <div className="historyList">
-                {history.slice(0, 7).map(item => (
-                  <div className="historyItem" key={item.id}>
-
-                    <div className="historyIcon">
-                      {item.mode === "demo" ? "D" : "AI"}
-                    </div>
-
-                    <div className="historyInfo">
-                      <b>{item.filename}</b>
-                      <small>
-                        {new Date(item.created_at).toLocaleString()}
-                      </small>
-                    </div>
-
-                    <div className="historyCount">
-                      <b>{item.total_detections}</b>
-                      <small>
-                        {item.mode === "demo" ? "DEMO" : "YOLO"}
-                      </small>
-                    </div>
-
-                    <a
-                      className="historyLink"
-                      href={`${API}/api/image/${item.id}`}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      View
-                    </a>
-
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <div className="historyFoot">
-              Showing {Math.min(history.length, 7)} recent analyses
-            </div>
-
-          </section>
-
-          <section className="panel">
-
-            <div className="panelHead">
-              <div>
-                <span className="eyebrow">MODEL EVALUATION</span>
-                <h3>OceanVision V2 performance</h3>
-              </div>
-            </div>
-
-            <p className="evaluationNote">
-              Held-out dataset test split: 118 images.
-              These metrics are not live prediction accuracy.
-            </p>
-
-            <Performance label="Mask precision" value={92.03} />
-            <Performance label="Box precision" value={79.74} />
-            <Performance label="Box mAP@50" value={67.26} />
-            <Performance label="Mask mAP@50" value={63.65} />
-            <Performance label="Box recall" value={60.88} />
-            <Performance label="Mask recall" value={54.62} />
-
-            <div className="modelDetails">
-              <span>Architecture</span><b>YOLO26n-seg</b>
-              <span>Parameters</span><b>2.7 million</b>
-              <span>Training resolution</span><b>640 px</b>
-              <span>Dataset images</span><b>1,156</b>
-              <span>Target classes</span><b>1 (fish)</b>
-            </div>
-
-          </section>
-
-        </div>
-
         <footer>
-          <b>OCEANVISION AI / V2</b>
-          <span>Marine computer vision - Research portfolio prototype</span>
+          <b>OCEANVISION AI / V3</b>
+          <span>Marine computer vision — Research portfolio</span>
         </footer>
-
       </section>
     </main>
   );
@@ -716,22 +836,207 @@ function Metric({
   );
 }
 
-function Performance({
-  label,
-  value
-}: {
-  label: string;
-  value: number;
-}) {
+function ResultCard({ result }: { result: Result }) {
+  const detections = [...result.detections].sort(
+    (a, b) => b.confidence - a.confidence
+  );
+
   return (
-    <div className="performance">
-      <div className="performanceHeader">
-        <span>{label}</span>
-        <b>{value.toFixed(2)}%</b>
+    <div className="modelResult">
+      <div className="imageHeading">
+        <b>{result.model_name || result.model}</b>
+        <span>{result.device}</span>
       </div>
-      <div className="performanceTrack">
-        <div style={{ width: `${value}%` }} />
+
+      <div className="outputImage">
+        <img
+          src={`${API}${result.annotated_image_url}`}
+          alt={`${result.model_name} segmentation output`}
+        />
       </div>
+
+      <div className="modelResultMetrics">
+        <Metric
+          label="DETECTIONS"
+          value={result.total_detections}
+          note="Predicted instances"
+        />
+        <Metric
+          label="MEAN CONFIDENCE"
+          value={
+            result.total_detections
+              ? formatNumber(result.mean_confidence, 2, 100, "%")
+              : "—"
+          }
+          note="Not accuracy"
+        />
+        <Metric
+          label="INFERENCE"
+          value={formatNumber(result.inference_ms, 2, 1, " ms")}
+          note="Model-reported latency"
+        />
+        <Metric
+          label="PROCESSING"
+          value={formatNumber(result.processing_ms, 2, 0.001, " s")}
+          note="Backend processing"
+        />
+      </div>
+
+      <div className="modelDetails">
+        <span>Model loading</span>
+        <b>{formatNumber(result.model_load_ms, 2, 1, " ms")}</b>
+
+        <span>Prediction duration</span>
+        <b>{formatNumber(result.prediction_ms, 2, 1, " ms")}</b>
+
+        <span>Threshold</span>
+        <b>{formatNumber(result.confidence_threshold, 0, 100, "%")}</b>
+      </div>
+
+      <div className="detectionHeader sectionGap">
+        <h3>Detected instances</h3>
+        <a
+          href={`${API}${result.annotated_image_url}`}
+          target="_blank"
+          rel="noreferrer"
+        >
+          Full image
+        </a>
+      </div>
+
+      {detections.length === 0 ? (
+        <div className="empty">No fish detected.</div>
+      ) : (
+        <div className="tableWrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Instance</th>
+                <th>Class</th>
+                <th>Confidence</th>
+                <th>Mask</th>
+              </tr>
+            </thead>
+            <tbody>
+              {detections.map((item, i) => (
+                <tr key={i}>
+                  <td>#{i + 1}</td>
+                  <td>{item.label}</td>
+                  <td>{formatNumber(item.confidence, 1, 100, "%")}</td>
+                  <td>{item.polygon?.length ? "Available" : "None"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+type Field = [string, string, number, string];
+
+function BenchmarkTable({
+  rows,
+  fields
+}: {
+  rows?: BenchmarkRow[] | null;
+  fields: Field[];
+}) {
+  const nano = rows?.find(r => r.model === "YOLO26n-seg");
+  const medium = rows?.find(r => r.model === "YOLO26m-seg");
+
+  if (!nano || !medium) {
+    return <div className="empty">Benchmark data unavailable.</div>;
+  }
+
+  return (
+    <div className="tableWrap">
+      <table className="benchmarkTable">
+        <thead>
+          <tr>
+            <th>Metric</th>
+            <th>YOLO26n-seg</th>
+            <th>YOLO26m-seg</th>
+          </tr>
+        </thead>
+        <tbody>
+          {fields.map(([key, label, multiplier, suffix]) => (
+            <tr key={key}>
+              <td>{label}</td>
+              <td>{formatNumber(nano[key], 2, multiplier, suffix)}</td>
+              <td>{formatNumber(medium[key], 2, multiplier, suffix)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function BenchmarkChart({
+  title,
+  rows,
+  field,
+  multiplier = 1,
+  suffix = "",
+  maximum
+}: {
+  title: string;
+  rows?: BenchmarkRow[] | null;
+  field: string;
+  multiplier?: number;
+  suffix?: string;
+  maximum?: number;
+}) {
+  const data = (rows || [])
+    .filter(r =>
+      r.model === "YOLO26n-seg" ||
+      r.model === "YOLO26m-seg"
+    )
+    .filter(r =>
+      r[field] !== null &&
+      r[field] !== undefined &&
+      r[field] !== "" &&
+      Number.isFinite(Number(r[field]))
+    )
+    .map(r => ({
+      name: String(r.model),
+      value: Number(r[field]) * multiplier
+    }));
+
+  const max = maximum ??
+    Math.max(1, ...data.map(r => r.value));
+
+  return (
+    <div className="benchmarkCard">
+      <h4>{title}</h4>
+
+      {data.length === 0 && (
+        <p className="evaluationNote">No data available.</p>
+      )}
+
+      {data.map(item => (
+        <div className="performance" key={item.name}>
+          <div className="performanceHeader">
+            <span>{item.name}</span>
+            <b>{item.value.toFixed(2)}{suffix}</b>
+          </div>
+
+          <div className="performanceTrack">
+            <div
+              className={
+                item.name === "YOLO26n-seg"
+                  ? "nanoBar"
+                  : "mediumBar"
+              }
+              style={{
+                width: `${Math.min(100, Math.max(0, item.value / max * 100))}%`
+              }}
+            />
+          </div>
+        </div>
+      ))}
     </div>
   );
 }

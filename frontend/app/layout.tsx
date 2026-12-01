@@ -1,19 +1,21 @@
-
 import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "OceanVision AI | Underwater Instance Segmentation",
+  title: "OceanVision AI V3 | Marine Intelligence",
   description:
-    "GPU-accelerated fish detection and instance segmentation using YOLO, FastAPI and Next.js.",
+    "GPU-accelerated underwater instance segmentation, dual-model comparison and performance benchmarking using YOLO26 Nano and Medium.",
   keywords: [
     "OceanVision AI",
     "Computer Vision",
-    "YOLO",
+    "YOLO26",
+    "Model Benchmarking",
     "Instance Segmentation",
     "Marine Monitoring",
-    "Deep Learning",
-    "PyTorch"
+    "PyTorch",
+    "CUDA",
+    "FastAPI",
+    "Next.js"
   ]
 };
 

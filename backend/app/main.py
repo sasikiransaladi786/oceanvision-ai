@@ -1,21 +1,44 @@
 
 import csv
+import io
 import json
+import sqlite3
+
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
+from uuid import uuid4
+from contextlib import closing, asynccontextmanager
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from PIL import Image
+
+from fastapi import (
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    UploadFile
+)
+
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from .db import connect, init_db, DATA_DIR
+
 from .inference import (
     analyze_image,
+    compare_models,
     model_status,
-    initialize_model
+    initialize_model,
+    MODEL_REGISTRY,
+    DEFAULT_MODEL,
+    DEFAULT_CONFIDENCE
 )
 
+
+BASE_DIR = Path(__file__).resolve().parents[1]
+BENCHMARK_DIR = BASE_DIR.parent / "benchmarks"
 
 UPLOAD_DIR = DATA_DIR / "uploads"
 RESULT_DIR = DATA_DIR / "results"
@@ -23,166 +46,435 @@ RESULT_DIR = DATA_DIR / "results"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 RESULT_DIR.mkdir(parents=True, exist_ok=True)
 
+MAX_UPLOAD_SIZE = 15 * 1024 * 1024
+MAX_IMAGE_PIXELS = 20_000_000
+
+SUPPORTED_FORMATS = {
+    ".jpg", ".jpeg", ".png", ".webp"
+}
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+
+    await run_in_threadpool(init_db)
+    await run_in_threadpool(initialize_model)
+
+    yield
+
 
 app = FastAPI(
     title="OceanVision AI API",
-    version="2.0.0"
+    description=(
+        "Underwater instance segmentation with "
+        "YOLO26 Nano and Medium model comparison"
+    ),
+    version="3.0.0",
+    lifespan=lifespan
 )
+
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000"],
     allow_credentials=True,
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["*"]
 )
 
 
-# Initialize database and AI model
-@app.on_event("startup")
-def startup():
-    init_db()
-    initialize_model()
+def utc_now():
+
+    return datetime.now(timezone.utc).isoformat()
 
 
-# Health and model status
-@app.get("/health")
-def health():
-    return {
-        "status": "ok",
-        **model_status()
-    }
+def validate_model(model_id):
 
-
-# Analyze uploaded image
-@app.post("/api/analyze")
-async def analyze(
-    file: UploadFile = File(...),
-    confidence: float = Form(
-        default=0.35,
-        ge=0.0,
-        le=1.0
-    )
-):
-    if not file.content_type or not file.content_type.startswith("image/"):
+    if model_id not in MODEL_REGISTRY:
         raise HTTPException(
             status_code=400,
-            detail="Please upload an image file."
+            detail=f"Unsupported model: {model_id}"
         )
 
-    suffix = Path(
-        file.filename or "upload.jpg"
-    ).suffix.lower()
+    if not MODEL_REGISTRY[model_id]["path"].is_file():
+        raise HTTPException(
+            status_code=503,
+            detail=f"Model unavailable: {model_id}"
+        )
 
-    if suffix not in {".jpg", ".jpeg", ".png", ".webp"}:
+
+def verify_image(image_path):
+
+    with Image.open(image_path) as image:
+
+        if image.format not in {"JPEG", "PNG", "WEBP"}:
+            raise ValueError("Unsupported image format.")
+
+        if image.width * image.height > MAX_IMAGE_PIXELS:
+            raise ValueError(
+                "Image exceeds the 20 megapixel limit."
+            )
+
+        image.verify()
+
+
+async def save_upload(file):
+
+    filename = Path(
+        (file.filename or "upload.jpg").replace("\\", "/")
+    ).name
+
+    suffix = Path(filename).suffix.lower()
+
+    if suffix not in SUPPORTED_FORMATS:
         raise HTTPException(
             status_code=400,
             detail="Supported formats: JPG, PNG, WEBP."
         )
 
-    stamp = datetime.now(timezone.utc).strftime(
-        "%Y%m%d%H%M%S%f"
-    )
+    if not (file.content_type or "").startswith("image/"):
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload an image file."
+        )
 
-    safe_name = f"{stamp}{suffix}"
+    content = await file.read(MAX_UPLOAD_SIZE + 1)
 
-    image_path = UPLOAD_DIR / safe_name
-    annotated_path = RESULT_DIR / f"{stamp}_annotated.jpg"
-
-    content = await file.read(15 * 1024 * 1024 + 1)
-
-    if len(content) > 15 * 1024 * 1024:
+    if len(content) > MAX_UPLOAD_SIZE:
         raise HTTPException(
             status_code=413,
             detail="Maximum upload size is 15 MB."
         )
 
-    image_path.write_bytes(content)
+    if not content:
+        raise HTTPException(
+            status_code=400,
+            detail="Uploaded file is empty."
+        )
+
+    upload_id = uuid4().hex
+
+    image_path = UPLOAD_DIR / f"{upload_id}{suffix}"
 
     try:
-        from PIL import Image
 
-        with Image.open(image_path) as im:
-            im.verify()
+        await run_in_threadpool(
+            image_path.write_bytes,
+            content
+        )
+
+        await run_in_threadpool(
+            verify_image,
+            image_path
+        )
+
+    except Exception as exc:
+
+        image_path.unlink(missing_ok=True)
+
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid image: {exc}"
+        )
+
+    return filename, upload_id, image_path
+
+
+def count_detections(detections):
+
+    counts = {}
+
+    for item in detections:
+
+        label = item["label"]
+
+        counts[label] = counts.get(label, 0) + 1
+
+    return counts
+
+
+def store_analysis(
+    conn,
+    filename,
+    image_path,
+    annotated_path,
+    result,
+    comparison_id=None
+):
+
+    counts = count_detections(
+        result["detections"]
+    )
+
+    created_at = utc_now()
+
+    cursor = conn.execute(
+        """
+        INSERT INTO analyses (
+            filename,
+            created_at,
+            mode,
+            total_detections,
+            species_json,
+            image_path,
+            annotated_path,
+            model_id,
+            model_name,
+            device,
+            confidence_threshold,
+            mean_confidence,
+            inference_ms,
+            processing_ms,
+            model_load_ms,
+            prediction_ms,
+            comparison_id
+        )
+        VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?
+        )
+        """,
+        (
+            filename,
+            created_at,
+            result["mode"],
+            result["total_detections"],
+            json.dumps(counts),
+            str(image_path),
+            str(annotated_path),
+            result["model_id"],
+            result["model_name"],
+            result["device"],
+            result["confidence_threshold"],
+            result["mean_confidence"],
+            result["inference_ms"],
+            result["processing_ms"],
+            result["model_load_ms"],
+            result["prediction_ms"],
+            comparison_id
+        )
+    )
+
+    analysis_id = cursor.lastrowid
+
+    return {
+        **result,
+        "id": analysis_id,
+        "filename": filename,
+        "created_at": created_at,
+        "species_counts": counts,
+        "comparison_id": comparison_id,
+        "annotated_image_url": (
+            f"/api/image/{analysis_id}"
+        )
+    }
+
+
+# --------------------------------------------------
+# HEALTH CHECK
+# --------------------------------------------------
+
+@app.get("/health")
+def health():
+
+    return {
+        "status": "ok",
+        "version": "3.0.0",
+        **model_status()
+    }
+
+
+# --------------------------------------------------
+# AVAILABLE MODELS
+# --------------------------------------------------
+
+@app.get("/api/models")
+def get_models():
+
+    return model_status()
+
+
+# --------------------------------------------------
+# SINGLE MODEL ANALYSIS
+# --------------------------------------------------
+
+@app.post("/api/analyze")
+async def analyze(
+    file: UploadFile = File(...),
+    confidence: float = Form(
+        default=DEFAULT_CONFIDENCE,
+        ge=0.0,
+        le=1.0
+    ),
+    model_id: Literal["nano", "medium"] = Form(
+        default=DEFAULT_MODEL
+    )
+):
+
+    validate_model(model_id)
+
+    filename, upload_id, image_path = (
+        await save_upload(file)
+    )
+
+    annotated_path = (
+        RESULT_DIR / f"{upload_id}_{model_id}.jpg"
+    )
+
+    try:
 
         result = await run_in_threadpool(
             analyze_image,
             image_path,
             annotated_path,
-            confidence
+            confidence,
+            model_id
         )
 
+        with closing(connect()) as conn:
+
+            with conn:
+
+                response = store_analysis(
+                    conn,
+                    filename,
+                    image_path,
+                    annotated_path,
+                    result
+                )
+
+        return response
+
     except Exception as exc:
+
         image_path.unlink(missing_ok=True)
         annotated_path.unlink(missing_ok=True)
 
         raise HTTPException(
-            status_code=422,
-            detail=f"Could not process image: {exc}"
+            status_code=500,
+            detail=f"Analysis failed: {exc}"
         )
 
-    # Count detected fish by label
-    counts = {}
 
-    for item in result["detections"]:
-        label = item["label"]
-        counts[label] = counts.get(label, 0) + 1
+# --------------------------------------------------
+# NANO VS MEDIUM COMPARISON
+# --------------------------------------------------
 
-    created_at = datetime.now(timezone.utc).isoformat()
+@app.post("/api/compare")
+async def compare(
+    file: UploadFile = File(...),
+    confidence: float = Form(
+        default=DEFAULT_CONFIDENCE,
+        ge=0.0,
+        le=1.0
+    )
+):
 
-    # Store analysis in database
-    with connect() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO analyses
-            (
-                filename,
-                created_at,
-                mode,
-                total_detections,
-                species_json,
-                image_path,
-                annotated_path
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                file.filename or safe_name,
-                created_at,
-                result["mode"],
-                len(result["detections"]),
-                json.dumps(counts),
-                str(image_path),
-                str(annotated_path)
-            )
+    validate_model("nano")
+    validate_model("medium")
+
+    filename, upload_id, image_path = (
+        await save_upload(file)
+    )
+
+    comparison_id = uuid4().hex
+
+    nano_output = (
+        RESULT_DIR / f"{upload_id}_nano.jpg"
+    )
+
+    medium_output = (
+        RESULT_DIR / f"{upload_id}_medium.jpg"
+    )
+
+    try:
+
+        comparison = await run_in_threadpool(
+            compare_models,
+            image_path,
+            nano_output,
+            medium_output,
+            confidence
         )
 
-        analysis_id = cur.lastrowid
-        conn.commit()
+        with closing(connect()) as conn:
 
-    # Return segmentation results
-    return {
-        "id": analysis_id,
-        "filename": file.filename or safe_name,
-        "created_at": created_at,
-        "mode": result["mode"],
-        "model": result["model"],
-        "device": result["device"],
-        "confidence_threshold": result["confidence_threshold"],
-        "inference_ms": result["inference_ms"],
-        "processing_ms": result["processing_ms"],
-        "total_detections": len(result["detections"]),
-        "species_counts": counts,
-        "detections": result["detections"],
-        "annotated_image_url": f"/api/image/{analysis_id}"
-    }
+            # Both records are committed together.
+            with conn:
+
+                nano = store_analysis(
+                    conn,
+                    filename,
+                    image_path,
+                    nano_output,
+                    comparison["nano"],
+                    comparison_id
+                )
+
+                medium = store_analysis(
+                    conn,
+                    filename,
+                    image_path,
+                    medium_output,
+                    comparison["medium"],
+                    comparison_id
+                )
+
+        nano_ms = nano["inference_ms"]
+        medium_ms = medium["inference_ms"]
+
+        return {
+            "mode": "comparison",
+            "comparison_id": comparison_id,
+            "filename": filename,
+            "device": comparison["device"],
+            "confidence_threshold": confidence,
+            "comparison_ms": comparison["comparison_ms"],
+            "nano": nano,
+            "medium": medium,
+            "metrics": {
+                "detection_difference": (
+                    medium["total_detections"]
+                    - nano["total_detections"]
+                ),
+                "confidence_difference": round(
+                    medium["mean_confidence"]
+                    - nano["mean_confidence"],
+                    4
+                ),
+                "inference_difference_ms": round(
+                    medium_ms - nano_ms,
+                    2
+                ),
+                "medium_latency_ratio": (
+                    round(medium_ms / nano_ms, 2)
+                    if nano_ms > 0
+                    else None
+                )
+            }
+        }
+
+    except Exception as exc:
+
+        image_path.unlink(missing_ok=True)
+        nano_output.unlink(missing_ok=True)
+        medium_output.unlink(missing_ok=True)
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Comparison failed: {exc}"
+        )
 
 
-# Retrieve annotated image
+# --------------------------------------------------
+# ANNOTATED IMAGE
+# --------------------------------------------------
+
 @app.get("/api/image/{analysis_id}")
 def get_image(analysis_id: int):
 
-    with connect() as conn:
+    with closing(connect()) as conn:
+
         row = conn.execute(
             """
             SELECT annotated_path
@@ -192,70 +484,116 @@ def get_image(analysis_id: int):
             (analysis_id,)
         ).fetchone()
 
-    if (
-        not row
-        or not row["annotated_path"]
-        or not Path(row["annotated_path"]).exists()
-    ):
+    if not row or not row["annotated_path"]:
+
         raise HTTPException(
             status_code=404,
             detail="Annotated image not found."
         )
 
+    image_path = Path(row["annotated_path"])
+
+    if not image_path.is_file():
+
+        raise HTTPException(
+            status_code=404,
+            detail="Annotated image file not found."
+        )
+
     return FileResponse(
-        row["annotated_path"],
+        image_path,
         media_type="image/jpeg"
     )
 
 
-# Retrieve analysis history
+# --------------------------------------------------
+# ANALYSIS HISTORY
+# --------------------------------------------------
+
 @app.get("/api/history")
-def history(limit: int = 20):
+def history(
+    limit: int = 20,
+    model_id: Literal["nano", "medium"] | None = None
+):
 
     limit = max(1, min(limit, 100))
 
-    with connect() as conn:
+    query = """
+        SELECT
+            id,
+            filename,
+            created_at,
+            mode,
+            total_detections,
+            species_json,
+            model_id,
+            model_name,
+            device,
+            confidence_threshold,
+            mean_confidence,
+            inference_ms,
+            processing_ms,
+            model_load_ms,
+            prediction_ms,
+            comparison_id
+        FROM analyses
+    """
+
+    parameters = []
+
+    if model_id:
+
+        query += " WHERE model_id = ?"
+        parameters.append(model_id)
+
+    query += " ORDER BY id DESC LIMIT ?"
+    parameters.append(limit)
+
+    with closing(connect()) as conn:
+
         rows = conn.execute(
-            """
-            SELECT
-                id,
-                filename,
-                created_at,
-                mode,
-                total_detections,
-                species_json
-            FROM analyses
-            ORDER BY id DESC
-            LIMIT ?
-            """,
-            (limit,)
+            query,
+            parameters
         ).fetchall()
 
-    return [
-        {
-            "id": row["id"],
-            "filename": row["filename"],
-            "created_at": row["created_at"],
-            "mode": row["mode"],
-            "total_detections": row["total_detections"],
-            "species_counts": json.loads(row["species_json"])
-        }
-        for row in rows
-    ]
+    results = []
+
+    for row in rows:
+
+        item = dict(row)
+
+        item["species_counts"] = json.loads(
+            item.pop("species_json")
+        )
+
+        item["annotated_image_url"] = (
+            f"/api/image/{item['id']}"
+        )
+
+        results.append(item)
+
+    return results
 
 
-# Dashboard summary
+# --------------------------------------------------
+# DASHBOARD SUMMARY
+# --------------------------------------------------
+
 @app.get("/api/summary")
 def summary():
 
-    with connect() as conn:
-        row = conn.execute(
+    with closing(connect()) as conn:
+
+        totals = conn.execute(
             """
             SELECT
                 COUNT(*) AS analyses,
                 COALESCE(
                     SUM(total_detections), 0
-                ) AS detections
+                ) AS detections,
+                COUNT(
+                    DISTINCT comparison_id
+                ) AS comparisons
             FROM analyses
             """
         ).fetchone()
@@ -268,49 +606,176 @@ def summary():
             """
         ).fetchall()
 
+        models = conn.execute(
+            """
+            SELECT
+                model_id,
+                COUNT(*) AS analyses,
+                SUM(total_detections) AS detections,
+                AVG(inference_ms) AS avg_inference_ms,
+                AVG(processing_ms) AS avg_processing_ms,
+                AVG(mean_confidence) AS avg_confidence
+            FROM analyses
+            GROUP BY model_id
+            """
+        ).fetchall()
+
+    model_statistics = {}
+
+    for row in models:
+
+        item = dict(row)
+
+        key = item.pop("model_id") or "legacy"
+
+        for field in (
+            "avg_inference_ms",
+            "avg_processing_ms",
+            "avg_confidence"
+        ):
+
+            if item[field] is not None:
+                item[field] = round(item[field], 4)
+
+        model_statistics[key] = item
+
     return {
-        "analyses": row["analyses"],
-        "detections": row["detections"],
+        "analyses": totals["analyses"],
+        "detections": totals["detections"],
+        "comparisons": totals["comparisons"],
         "model": model_status(),
         "modes": {
             row["mode"]: row["count"]
             for row in modes
+        },
+        "model_statistics": model_statistics
+    }
+
+
+# --------------------------------------------------
+# TRAINING AND EVALUATION BENCHMARKS
+# --------------------------------------------------
+
+def read_benchmark_csv(filename):
+
+    path = BENCHMARK_DIR / filename
+
+    if not path.is_file():
+        return None
+
+    with path.open(
+        "r",
+        encoding="utf-8-sig",
+        newline=""
+    ) as file:
+
+        return list(csv.DictReader(file))
+
+
+def read_benchmark_json(filename):
+
+    path = BENCHMARK_DIR / filename
+
+    if not path.is_file():
+        return None
+
+    with path.open(
+        "r",
+        encoding="utf-8"
+    ) as file:
+
+        return json.load(file)
+
+
+@app.get("/api/benchmarks")
+def benchmarks():
+
+    return {
+        "evaluation": read_benchmark_json(
+            "model_comparison.json"
+        ),
+        "training": read_benchmark_csv(
+            "training_comparison.csv"
+        ),
+        "cloud_gpu": read_benchmark_json(
+            "single_image_gpu_benchmark.json"
+        ),
+        "local_gpu": read_benchmark_csv(
+            "local_gpu_benchmark.csv"
+        ),
+        "notes": {
+            "evaluation": (
+                "Held-out test dataset evaluation."
+            ),
+            "cloud_gpu": (
+                "Tesla T4 single-image inference benchmark."
+            ),
+            "local_gpu": (
+                "GTX 1650 synthetic-image feasibility test."
+            ),
+            "confidence": (
+                "Detection confidence is not model accuracy."
+            )
         }
     }
 
 
-# Export analysis history as CSV
+# --------------------------------------------------
+# CSV EXPORT
+# --------------------------------------------------
+
 @app.get("/api/export.csv")
 def export_csv():
 
-    with connect() as conn:
+    columns = [
+        "id",
+        "filename",
+        "created_at",
+        "mode",
+        "total_detections",
+        "species_json",
+        "model_id",
+        "model_name",
+        "device",
+        "confidence_threshold",
+        "mean_confidence",
+        "inference_ms",
+        "processing_ms",
+        "model_load_ms",
+        "prediction_ms",
+        "comparison_id"
+    ]
+
+    with closing(connect()) as conn:
+
         rows = conn.execute(
-            """
-            SELECT
-                id,
-                filename,
-                created_at,
-                mode,
-                total_detections,
-                species_json
+            f"""
+            SELECT {", ".join(columns)}
             FROM analyses
             ORDER BY id DESC
             """
         ).fetchall()
 
+    def safe_csv_value(value):
+
+        if isinstance(value, str):
+
+            if value.lstrip().startswith(
+                ("=", "+", "-", "@", "\t", "\r", "\n")
+            ):
+                return "'" + value
+
+        return value
+
     def generate():
-        import io
 
         buffer = io.StringIO()
         writer = csv.writer(buffer)
 
         writer.writerow([
-            "id",
-            "filename",
-            "created_at",
-            "mode",
-            "total_detections",
-            "species_counts"
+            "species_counts" if c == "species_json"
+            else c
+            for c in columns
         ])
 
         yield buffer.getvalue()
@@ -319,13 +784,10 @@ def export_csv():
         buffer.truncate(0)
 
         for row in rows:
+
             writer.writerow([
-                row["id"],
-                row["filename"],
-                row["created_at"],
-                row["mode"],
-                row["total_detections"],
-                row["species_json"]
+                safe_csv_value(row[column])
+                for column in columns
             ])
 
             yield buffer.getvalue()
@@ -337,7 +799,9 @@ def export_csv():
         generate(),
         media_type="text/csv",
         headers={
-            "Content-Disposition":
-                "attachment; filename=oceanvision-report.csv"
+            "Content-Disposition": (
+                "attachment; "
+                "filename=oceanvision-v3-report.csv"
+            )
         }
     )

@@ -1,0 +1,3 @@
+model,gpu,batch_size,unique_images,total_predictions,mean_inference_ms,median_inference_ms,p95_inference_ms,mean_pipeline_ms,median_pipeline_ms,p95_pipeline_ms,estimated_images_per_second,peak_gpu_allocated_gb,peak_gpu_reserved_gb
+YOLO26n-seg,Tesla T4,1,50,150,14.84,14.24,21.11,21.94,21.22,29.67,45.58,0.112,0.137
+YOLO26m-seg,Tesla T4,1,50,150,33.95,34.11,34.89,40.42,40.43,41.44,24.74,0.269,0.305
