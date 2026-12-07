@@ -1,5 +1,5 @@
-
-# OceanVision AI — V3
+﻿
+# OceanVision AI â€” V3
 
 ### GPU-Accelerated Underwater Instance Segmentation & Model Benchmarking
 
@@ -41,23 +41,21 @@ computer vision applications.
 - Nano achieved lower inference latency and a substantially
   smaller checkpoint size.
 
+
 ## Application Preview
 
 ### V3 Monitoring Dashboard
 
-![V3 Dashboard](screenshots/v3-dashboard.png)
+![OceanVision V3 Dashboard](screenshots/dashboard.png)
 
-### Side-by-Side Model Comparison
+### Fish Instance Segmentation
 
-![Model Comparison](screenshots/v3-comparison.png)
+![Fish Segmentation](screenshots/segmentation.png)
 
-### Held-Out Model Evaluation
+### Nano vs Medium Model Comparison
 
-![Model Evaluation](screenshots/v3-evaluation.png)
+![Dual Model Comparison](screenshots/comparison.png)
 
-### Training and Hardware Benchmarks
-
-![Hardware Benchmarks](screenshots/v3-benchmarks.png)
 
 ## Key Features
 
@@ -129,7 +127,7 @@ models in GPU memory simultaneously.
 
 ## Machine Learning Development
 
-### V1 — Object Detection Baseline
+### V1 â€” Object Detection Baseline
 
 The initial experiment used YOLO26n object detection.
 
@@ -142,7 +140,7 @@ The dataset also contained an artifact-related class named
 These observations motivated a revised data preparation
 strategy and a single-class segmentation approach.
 
-### V2 — Fish Instance Segmentation
+### V2 â€” Fish Instance Segmentation
 
 Fish-related annotations were consolidated into a single
 `fish` class, while artifact annotations were removed.
@@ -151,7 +149,7 @@ A pretrained YOLO26n-seg model was fine-tuned using the
 cleaned dataset to predict individual fish instances and
 their segmentation masks.
 
-### V3 — Comparative Model Engineering
+### V3 â€” Comparative Model Engineering
 
 A pretrained YOLO26m-seg model was fine-tuned using the
 same dataset preparation procedure and split sizes.
@@ -268,7 +266,7 @@ training results.
 Training-time GPU allocator measurements were available
 for Medium but not recorded for Nano.
 
-## Cloud GPU Benchmark — NVIDIA Tesla T4
+## Cloud GPU Benchmark â€” NVIDIA Tesla T4
 
 ### Benchmark Methodology
 
@@ -302,7 +300,7 @@ model inference latency of Nano.
 Estimated throughput is calculated from prediction
 pipeline duration and is not measured video FPS.
 
-## Local GPU Feasibility — NVIDIA GTX 1650
+## Local GPU Feasibility â€” NVIDIA GTX 1650
 
 Both models were tested on a Windows machine equipped
 with an NVIDIA GTX 1650 and 4 GB VRAM.
@@ -455,7 +453,7 @@ inference when CUDA is unavailable.
 Model weights are distributed separately through
 GitHub Releases.
 
-- [Nano checkpoint — V2.0.0](https://github.com/sasikiransaladi786/oceanvision-ai/releases/download/v2.0.0/oceanvision-v2-seg.pt)
+- [Nano checkpoint â€” V2.0.0](https://github.com/sasikiransaladi786/oceanvision-ai/releases/download/v2.0.0/oceanvision-v2-seg.pt)
 - [GitHub Releases](https://github.com/sasikiransaladi786/oceanvision-ai/releases)
 
 Download the Nano and Medium checkpoints and place
@@ -766,3 +764,4 @@ Dataset licensing remains separate from software licensing.
 OceanVision AI is a research and engineering portfolio
 prototype. It is not a production-certified marine
 monitoring or ecological population measurement system.
+
